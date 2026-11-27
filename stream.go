@@ -23,6 +23,10 @@ const (
 	streamRemoteClose
 	streamClosed
 	streamReset
+	// streamAborted marks a stream whose underlying session was torn down
+	// abnormally (e.g. a failed keep-alive or a broken transport). Unlike a
+	// graceful close, in-flight work on the stream did not complete.
+	streamAborted
 )
 
 // Stream is used to represent a logical stream within a session. Methods on
@@ -62,6 +66,12 @@ type Stream struct {
 	// closeTimer is set with stateLock held to honor the StreamCloseTimeout
 	// setting on Session.
 	closeTimer *time.Timer
+
+	// closeErr records why an abnormally terminated stream failed. It is only
+	// set together with streamAborted and returned by blocked Read/Write
+	// calls so callers can tell a transport failure apart from a graceful
+	// end-of-stream (io.EOF).
+	closeErr error
 }
 
 // newStream is used to construct a new stream within
@@ -104,6 +114,7 @@ func (s *Stream) StreamID() uint32 {
 func (s *Stream) Read(b []byte) (n int, err error) {
 	defer asyncNotify(s.recvNotifyCh)
 START:
+	var abortErr error
 
 	// If the stream is closed and there's no data buffered, return EOF
 	s.stateLock.Lock()
@@ -123,6 +134,17 @@ START:
 	case streamReset:
 		s.stateLock.Unlock()
 		return 0, ErrConnectionReset
+	case streamAborted:
+		// Data already delivered to the receive buffer is never discarded:
+		// drain it first, and only return the failure once the buffer is empty.
+		s.recvLock.Lock()
+		hasBuffered := s.recvBuf != nil && s.recvBuf.Len() > 0
+		s.recvLock.Unlock()
+		if !hasBuffered {
+			s.stateLock.Unlock()
+			return 0, s.closeErr
+		}
+		abortErr = s.closeErr
 	}
 	s.stateLock.Unlock()
 
@@ -130,6 +152,9 @@ START:
 	s.recvLock.Lock()
 	if s.recvBuf == nil || s.recvBuf.Len() == 0 {
 		s.recvLock.Unlock()
+		if abortErr != nil {
+			return 0, abortErr
+		}
 		goto WAIT
 	}
 
@@ -201,6 +226,9 @@ START:
 	case streamReset:
 		s.stateLock.Unlock()
 		return 0, ErrConnectionReset
+	case streamAborted:
+		s.stateLock.Unlock()
+		return 0, s.closeErr
 	}
 	s.stateLock.Unlock()
 
@@ -353,6 +381,7 @@ func (s *Stream) Close() error {
 
 	case streamClosed:
 	case streamReset:
+	case streamAborted:
 	default:
 		panic("unhandled state")
 	}
@@ -414,6 +443,19 @@ func (s *Stream) forceClose() {
 	s.notifyWaiting()
 }
 
+// abort is used when the session is torn down abnormally. Every stream on
+// the session fails: data already delivered into a stream's receive buffer is
+// still readable, but once it is drained, and for every blocked or future
+// Read/Write, the caller receives closeErr instead of io.EOF, so a transport
+// failure can never be mistaken for a graceful end of stream.
+func (s *Stream) abort(closeErr error) {
+	s.stateLock.Lock()
+	s.state = streamAborted
+	s.closeErr = closeErr
+	s.stateLock.Unlock()
+	s.notifyWaiting()
+}
+
 // processFlags is used to update the state of the stream
 // based on set flags, if any. Lock must be held
 func (s *Stream) processFlags(flags uint16) error {
@@ -442,6 +484,10 @@ func (s *Stream) processFlags(flags uint16) error {
 	}
 	if flags&flagFIN == flagFIN {
 		switch s.state {
+		case streamAborted:
+			// The session has already failed this stream; a late FIN cannot
+			// turn an abnormal teardown into a graceful close.
+			return nil
 		case streamSYNSent:
 			fallthrough
 		case streamSYNReceived:
@@ -459,7 +505,9 @@ func (s *Stream) processFlags(flags uint16) error {
 		}
 	}
 	if flags&flagRST == flagRST {
-		s.state = streamReset
+		if s.state != streamAborted {
+			s.state = streamReset
+		}
 		closeStream = true
 		s.notifyWaiting()
 	}

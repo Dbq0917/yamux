@@ -138,3 +138,43 @@ provide an error code:
 * 0x0 Normal termination
 * 0x1 Protocol error
 * 0x2 Internal error
+
+### Keep-alive failure tolerance
+
+Keep-alive pings are probes, not a death sentence. A single missed ping
+can be caused by a transient packet loss or a short pause on the peer,
+and must not tear down the session and every stream riding on it.
+
+A session is closed only after keep-alive probes have failed a
+configurable number of times in a row (`KeepAliveFailureThreshold`),
+or after the failures have spanned a configurable maximum duration
+(`KeepAliveTimeout`) measured from the first failure, whichever comes
+first. A single successful ping resets the consecutive-failure counter
+back to zero, so intermittent failures never accumulate. The time bound
+guarantees that a genuinely dead peer is still reported promptly instead
+of being kept alive for many ping intervals.
+
+### Stream fate on teardown
+
+The two teardown paths are reported to streams differently so that
+callers can tell a completed request from a failed one:
+
+* A graceful termination (an explicit session close with no recorded
+  failure) ends idle streams with end-of-stream. A blocked or future
+  `Read` returns `io.EOF`, matching the normal half-close behavior.
+
+* An abnormal termination (a failed keep-alive, or a transport read/write
+  error) fails every stream on the session with the shutdown cause. A
+  blocked or future `Read` or `Write` returns that error, never `io.EOF`
+  or a silent success. `Accept` and opening a new stream fail with the
+  same cause.
+
+Data already delivered into a stream's receive buffer is never silently
+discarded on an abnormal termination: it remains readable and is drained
+first, and the failure error is only returned once the buffer is empty.
+Data still in flight on the transport at the moment of teardown has no
+delivery guarantee; the streams carrying it fail and their requests must
+be retried by the application, which can safely do so because a failed
+stream never reports success. Streams are not resumable across a new
+session: a reconnect creates fresh streams, and only requests whose
+response was never received (or that are idempotent) should be retried.

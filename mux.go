@@ -23,6 +23,22 @@ type Config struct {
 	// KeepAliveInterval is how often to perform the keep alive
 	KeepAliveInterval time.Duration
 
+	// KeepAliveFailureThreshold is the number of consecutive keep-alive
+	// pings that may fail before the session is torn down. A value of 1
+	// preserves the historical behavior where the first failed ping closes
+	// the session. A higher value lets the session ride out a transient
+	// network blip or a short peer pause: only back-to-back failures count,
+	// and a single successful ping resets the streak back to zero.
+	KeepAliveFailureThreshold int
+
+	// KeepAliveTimeout bounds how long the session may stay in a degraded
+	// state, measured from the first failed keep-alive ping, before it is
+	// torn down even if KeepAliveFailureThreshold has not been reached.
+	// This guarantees that a genuinely dead peer is reported promptly
+	// instead of being kept alive for many ping intervals. A zero value
+	// disables the time bound and relies on KeepAliveFailureThreshold alone.
+	KeepAliveTimeout time.Duration
+
 	// ConnectionWriteTimeout is meant to be a "safety valve" timeout after
 	// we which will suspect a problem with the underlying connection and
 	// close it. This is only applied to writes, where's there's generally
@@ -64,14 +80,16 @@ func (c *Config) Clone() *Config {
 // DefaultConfig is used to return a default configuration
 func DefaultConfig() *Config {
 	return &Config{
-		AcceptBacklog:          256,
-		EnableKeepAlive:        true,
-		KeepAliveInterval:      30 * time.Second,
-		ConnectionWriteTimeout: 10 * time.Second,
-		MaxStreamWindowSize:    initialStreamWindow,
-		StreamCloseTimeout:     5 * time.Minute,
-		StreamOpenTimeout:      75 * time.Second,
-		LogOutput:              os.Stderr,
+		AcceptBacklog:             256,
+		EnableKeepAlive:           true,
+		KeepAliveInterval:         30 * time.Second,
+		KeepAliveFailureThreshold: 3,
+		KeepAliveTimeout:          90 * time.Second,
+		ConnectionWriteTimeout:    10 * time.Second,
+		MaxStreamWindowSize:       initialStreamWindow,
+		StreamCloseTimeout:        5 * time.Minute,
+		StreamOpenTimeout:         75 * time.Second,
+		LogOutput:                 os.Stderr,
 	}
 }
 
@@ -82,6 +100,12 @@ func VerifyConfig(config *Config) error {
 	}
 	if config.KeepAliveInterval == 0 {
 		return fmt.Errorf("keep-alive interval must be positive")
+	}
+	if config.KeepAliveFailureThreshold < 1 {
+		return fmt.Errorf("keep-alive failure threshold must be positive")
+	}
+	if config.KeepAliveTimeout < 0 {
+		return fmt.Errorf("keep-alive timeout must be non-negative")
 	}
 	if config.MaxStreamWindowSize < initialStreamWindow {
 		return fmt.Errorf("MaxStreamWindowSize must be larger than %d", initialStreamWindow)

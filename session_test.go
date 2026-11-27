@@ -1230,6 +1230,10 @@ func TestKeepAlive_Timeout(t *testing.T) {
 	defer func() { _ = client.Close() }()
 
 	serverConf := testConf()
+	serverConf.KeepAliveInterval = 25 * time.Millisecond
+	serverConf.ConnectionWriteTimeout = 25 * time.Millisecond
+	serverConf.KeepAliveFailureThreshold = 2
+	serverConf.KeepAliveTimeout = 0 // Rely purely on the failure count.
 	serverLogs := captureLogs(serverConf)
 	server, err := Server(conn2, serverConf)
 	if err != nil {
@@ -1262,9 +1266,117 @@ func TestKeepAlive_Timeout(t *testing.T) {
 		t.Fatalf("server should have closed")
 	}
 
-	if !serverLogs.match([]string{"[ERR] yamux: keepalive failed: i/o deadline reached"}) {
+	if !serverLogs.match([]string{
+		"[WARN] yamux: keepalive attempt 1/2 failed: i/o deadline reached",
+		"[ERR] yamux: keepalive failed after 2 consecutive attempt(s): i/o deadline reached",
+	}) {
 		t.Fatalf("server log incorect: %v", serverLogs.logs())
 	}
+}
+
+// TestKeepAlive_ToleratesTransientFailure verifies that a single failed ping
+// does not tear the session down while the failure threshold is higher, and
+// that a later successful ping resets the failure streak.
+func TestKeepAlive_ToleratesTransientFailure(t *testing.T) {
+	conn1, conn2 := testConnPipe(t)
+
+	clientConf := testConf()
+	clientConf.ConnectionWriteTimeout = time.Hour
+	clientConf.EnableKeepAlive = false
+	_ = captureLogs(clientConf)
+	client, err := Client(conn1, clientConf)
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	serverConf := testConf()
+	serverConf.KeepAliveInterval = 25 * time.Millisecond
+	serverConf.ConnectionWriteTimeout = 25 * time.Millisecond
+	serverConf.KeepAliveFailureThreshold = 3
+	serverConf.KeepAliveTimeout = 0
+	server, err := Server(conn2, serverConf)
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	defer func() { _ = server.Close() }()
+
+	// Block responses long enough for two keep-alive probes to fail, then
+	// recover. The session must survive because the threshold is three.
+	clientConn := client.conn.(*pipeConn)
+	clientConn.writeBlocker.Lock()
+	time.Sleep(120 * time.Millisecond)
+	clientConn.writeBlocker.Unlock()
+
+	if server.IsClosed() {
+		t.Fatalf("session should tolerate transient keep-alive failures")
+	}
+
+	// Give the next probe a chance to succeed and reset the streak.
+	time.Sleep(80 * time.Millisecond)
+	if server.IsClosed() {
+		t.Fatalf("session should remain open after a successful probe")
+	}
+
+	// Two more isolated failures, each followed by recovery, must never add
+	// up to the threshold because the streak is reset by success.
+	for i := 0; i < 2; i++ {
+		clientConn.writeBlocker.Lock()
+		time.Sleep(45 * time.Millisecond)
+		clientConn.writeBlocker.Unlock()
+		time.Sleep(80 * time.Millisecond)
+	}
+	if server.IsClosed() {
+		t.Fatalf("non-consecutive failures must not close the session")
+	}
+}
+
+// TestKeepAlive_TimeoutCap verifies that KeepAliveTimeout closes the session
+// even when the consecutive-failure threshold has not been reached.
+func TestKeepAlive_TimeoutCap(t *testing.T) {
+	conn1, conn2 := testConnPipe(t)
+
+	clientConf := testConf()
+	clientConf.ConnectionWriteTimeout = time.Hour
+	clientConf.EnableKeepAlive = false
+	_ = captureLogs(clientConf)
+	client, err := Client(conn1, clientConf)
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	serverConf := testConf()
+	serverConf.KeepAliveInterval = 40 * time.Millisecond
+	serverConf.ConnectionWriteTimeout = 20 * time.Millisecond
+	serverConf.KeepAliveFailureThreshold = 100 // Unreachable within the test.
+	serverConf.KeepAliveTimeout = 90 * time.Millisecond
+	server, err := Server(conn2, serverConf)
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	defer func() { _ = server.Close() }()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := server.Accept()
+		errCh <- err
+	}()
+
+	clientConn := client.conn.(*pipeConn)
+	clientConn.writeBlocker.Lock()
+
+	select {
+	case err := <-errCh:
+		if err != ErrKeepAliveTimeout {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("KeepAliveTimeout did not bound the failure window")
+	}
+
+	// Unblock writes so the client's deferred Close can drain and shut down.
+	clientConn.writeBlocker.Unlock()
 }
 
 func TestLargeWindow(t *testing.T) {

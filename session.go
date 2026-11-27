@@ -284,6 +284,7 @@ func (s *Session) Close() error {
 	if s.shutdownErr == nil {
 		s.shutdownErr = ErrSessionShutdown
 	}
+	closeErr := s.shutdownErr
 	s.shutdownErrLock.Unlock()
 
 	close(s.shutdownCh)
@@ -294,7 +295,15 @@ func (s *Session) Close() error {
 	s.streamLock.Lock()
 	defer s.streamLock.Unlock()
 	for _, stream := range s.streams {
-		stream.forceClose()
+		// An explicit Close with no recorded failure is a graceful teardown.
+		// Any other path (keep-alive death, transport read/write error) fails
+		// the streams with the shutdown cause so callers cannot confuse it with
+		// a peer-driven end of stream.
+		if closeErr != nil && closeErr != ErrSessionShutdown {
+			stream.abort(closeErr)
+		} else {
+			stream.forceClose()
+		}
 	}
 	<-s.sendDoneCh
 	return nil
@@ -363,18 +372,54 @@ func (s *Session) Ping() (time.Duration, error) {
 
 // keepalive is a long running goroutine that periodically does
 // a ping to keep the connection alive.
+//
+// A single failed ping is treated as a transient blip rather than an
+// immediate session teardown. The session is only closed when the keep-alive
+// probes have failed KeepAliveFailureThreshold times in a row, or when the
+// failures have spanned KeepAliveTimeout since the first failure. A single
+// successful ping clears the failure streak, so an intermittent packet loss or
+// a short peer pause never tears down the streams riding on the session.
 func (s *Session) keepalive() {
+	var consecutiveFailures int
+	var firstFailure time.Time
+
+	timer := time.NewTimer(s.config.KeepAliveInterval)
+	defer timer.Stop()
+
 	for {
 		select {
-		case <-time.After(s.config.KeepAliveInterval):
+		case <-timer.C:
 			_, err := s.Ping()
-			if err != nil {
-				if err != ErrSessionShutdown {
-					s.logger.Printf("[ERR] yamux: keepalive failed: %v", err)
-					s.exitErr(ErrKeepAliveTimeout)
-				}
+			if err == nil {
+				consecutiveFailures = 0
+				firstFailure = time.Time{}
+				timer.Reset(s.config.KeepAliveInterval)
+				continue
+			}
+			if err == ErrSessionShutdown || s.IsClosed() {
 				return
 			}
+
+			if consecutiveFailures == 0 {
+				firstFailure = time.Now()
+			}
+			consecutiveFailures++
+
+			hitThreshold := consecutiveFailures >= s.config.KeepAliveFailureThreshold
+			hitTimeout := s.config.KeepAliveTimeout > 0 &&
+				time.Since(firstFailure) >= s.config.KeepAliveTimeout
+
+			if hitThreshold || hitTimeout {
+				s.logger.Printf("[ERR] yamux: keepalive failed after %d consecutive attempt(s): %v",
+					consecutiveFailures, err)
+				s.exitErr(ErrKeepAliveTimeout)
+				return
+			}
+
+			s.logger.Printf("[WARN] yamux: keepalive attempt %d/%d failed: %v",
+				consecutiveFailures, s.config.KeepAliveFailureThreshold, err)
+			timer.Reset(s.config.KeepAliveInterval)
+
 		case <-s.shutdownCh:
 			return
 		}
