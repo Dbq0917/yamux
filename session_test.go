@@ -364,6 +364,180 @@ func TestCloseBeforeAck(t *testing.T) {
 	})
 }
 
+// TestOpenCloseWithoutAck verifies that closing a stream whose SYN was never
+// acknowledged returns the inflight SYN credit immediately. The remote side
+// never accepts the streams, so without the fix the backlog fills up after
+// AcceptBacklog open/close cycles and every subsequent OpenStream blocks until
+// the stream close timeout fires.
+func TestOpenCloseWithoutAck(t *testing.T) {
+	testConnTypes(t, func(t testing.TB, clientConn, serverConn io.ReadWriteCloser) {
+		cfg := testConfNoKeepAlive()
+		cfg.AcceptBacklog = 8
+		client, server := testClientServerConfig(t, clientConn, serverConn, cfg, cfg.Clone())
+
+		// Open and immediately close many more streams than the backlog allows
+		// (several hundred churn cycles) without the server ever accepting
+		// (acknowledging) them.
+		iterations := client.config.AcceptBacklog * 64
+		for i := 0; i < iterations; i++ {
+			stream, err := client.OpenStream()
+			if err != nil {
+				t.Fatalf("iteration %d: %v", i, err)
+			}
+			if err := stream.Close(); err != nil {
+				t.Fatalf("iteration %d: close: %v", i, err)
+			}
+		}
+
+		// Every inflight slot must have been returned: the next open must not
+		// queue behind a leaked semaphore token.
+		errCh := make(chan error, 1)
+		go func() {
+			stream, err := client.OpenStream()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			errCh <- stream.Close()
+		}()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("final open/close: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out opening a new stream after open/close churn")
+		}
+
+		client.streamLock.Lock()
+		inflight := len(client.inflight)
+		streams := len(client.streams)
+		client.streamLock.Unlock()
+		if inflight != 0 {
+			t.Fatalf("expected no inflight SYNs, got %d", inflight)
+		}
+		if streams != 0 {
+			t.Fatalf("expected no tracked streams, got %d", streams)
+		}
+		if len(client.synCh) != 0 {
+			t.Fatalf("expected empty SYN semaphore, got %d tokens", len(client.synCh))
+		}
+
+		// The session must stay healthy so that an acknowledged stream still
+		// goes through the normal half-close flow.
+		if client.IsClosed() || server.IsClosed() {
+			t.Fatal("sessions must remain open")
+		}
+	})
+}
+
+// TestCloseBeforeAck_WithData verifies that a stream which already carried
+// data keeps the half-close (FIN) flow even when its SYN was not yet
+// acknowledged: the peer must still receive the buffered data followed by EOF,
+// rather than a reset, while the local inflight credit is returned at once.
+func TestCloseBeforeAck_WithData(t *testing.T) {
+	testConnTypes(t, func(t testing.TB, clientConn, serverConn io.ReadWriteCloser) {
+		cfg := testConfNoKeepAlive()
+		cfg.AcceptBacklog = 8
+		client, server := testClientServerConfig(t, clientConn, serverConn, cfg, cfg.Clone())
+
+		payload := []byte("hello-before-ack")
+		stream, err := client.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Write(payload); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		// Close before the server has accepted (ACKed) the stream.
+		if err := stream.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+
+		// The credit is reclaimed immediately even though the stream lingers in
+		// the map to complete the half-close.
+		client.streamLock.Lock()
+		inflight := len(client.inflight)
+		client.streamLock.Unlock()
+		if inflight != 0 {
+			t.Fatalf("expected inflight credit returned, got %d", inflight)
+		}
+
+		// The peer must observe the data and then a clean EOF, not a reset.
+		peer, err := server.AcceptStream()
+		if err != nil {
+			t.Fatalf("accept: %v", err)
+		}
+		buf := make([]byte, len(payload)+1)
+		n, err := io.ReadFull(peer, buf[:len(payload)])
+		if err != nil {
+			t.Fatalf("read data: n=%d err=%v", n, err)
+		}
+		if string(buf[:len(payload)]) != string(payload) {
+			t.Fatalf("bad payload: %q", buf[:len(payload)])
+		}
+		if n2, err := peer.Read(buf); err != io.EOF || n2 != 0 {
+			t.Fatalf("expected EOF, got n=%d err=%v", n2, err)
+		}
+
+		// Reclaimed credit keeps new opens flowing without blocking.
+		errCh := make(chan error, 1)
+		go func() {
+			next, err := client.OpenStream()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			errCh <- next.Close()
+		}()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out reopening stream after data-bearing close")
+		}
+	})
+}
+
+// TestCloseBeforeAck_Reset verifies that a stream opened and immediately
+// closed without sending data is reset (RST) rather than half-closed, and that
+// tearing it down returns the local credit immediately.
+func TestCloseBeforeAck_Reset(t *testing.T) {
+	testConnTypes(t, func(t testing.TB, clientConn, serverConn io.ReadWriteCloser) {
+		cfg := testConfNoKeepAlive()
+		cfg.AcceptBacklog = 8
+		client, server := testClientServerConfig(t, clientConn, serverConn, cfg, cfg.Clone())
+
+		stream, err := client.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+
+		// The stream and its inflight tracking are gone and the credit is back.
+		client.streamLock.Lock()
+		inflight := len(client.inflight)
+		streams := len(client.streams)
+		client.streamLock.Unlock()
+		if inflight != 0 || streams != 0 {
+			t.Fatalf("expected full local cleanup, got inflight=%d streams=%d", inflight, streams)
+		}
+
+		peer, err := server.AcceptStream()
+		if err != nil {
+			t.Fatalf("accept: %v", err)
+		}
+		buf := make([]byte, 4)
+		if _, err := peer.Read(buf); err != ErrConnectionReset {
+			t.Fatalf("expected connection reset on peer, got %v", err)
+		}
+	})
+}
+
 func TestAccept(t *testing.T) {
 	client, server := testClientServer(t)
 

@@ -59,6 +59,12 @@ type Stream struct {
 	// establishCh is notified if the stream is established or being closed.
 	establishCh chan struct{}
 
+	// dataSent reports whether application data has been written on the stream.
+	// A stream closed while still in streamSYNSent and without any data sent
+	// never completed its handshake, so it is reset instead of half-closed.
+	// Guarded by stateLock.
+	dataSent bool
+
 	// closeTimer is set with stateLock held to honor the StreamCloseTimeout
 	// setting on Session.
 	closeTimer *time.Timer
@@ -230,6 +236,12 @@ START:
 	// Reduce our send window
 	atomic.AddUint32(&s.sendWindow, ^uint32(max-1))
 
+	// Record that application data has been sent so Close knows this stream
+	// must go through the half-close flow rather than an immediate reset.
+	s.stateLock.Lock()
+	s.dataSent = true
+	s.stateLock.Unlock()
+
 	// Unlock
 	return int(max), err
 
@@ -331,34 +343,86 @@ func (s *Stream) sendClose() error {
 	return nil
 }
 
+// sendReset is used to send a RST, tearing the stream down immediately rather
+// than going through the half-close flow.
+func (s *Stream) sendReset() error {
+	s.controlHdrLock.Lock()
+	defer s.controlHdrLock.Unlock()
+
+	s.controlHdr.encode(typeWindowUpdate, flagRST, s.id, 0)
+	if err := s.session.waitForSendErr(s.controlHdr, nil, s.controlErr); err != nil {
+		if errors.Is(err, ErrSessionShutdown) || errors.Is(err, ErrConnectionWriteTimeout) {
+			// Message left in ready queue, header re-use is unsafe.
+			s.controlHdr = header(make([]byte, headerSize))
+		}
+		return err
+	}
+	return nil
+}
+
 // Close is used to close the stream. It is safe to call Close concurrently.
 func (s *Stream) Close() error {
-	closeStream := false
+	// Decide what to do while holding only stateLock. Any session bookkeeping
+	// that takes streamLock is performed after the lock is released so that we
+	// never invert the locking order used by Session.Close/forceClose.
+	var (
+		reset           bool
+		sendFin         bool
+		removeStream    bool
+		releaseCredit   bool
+		startCloseTimer bool
+	)
 	s.stateLock.Lock()
 	switch s.state {
-	// Opened means we need to signal a close
+	// The stream never completed its handshake. When no application data was
+	// sent the peer has nothing to read, so a FIN half-close would only hold
+	// the inflight SYN credit hostage until the remote side reacts. Reset it
+	// and return the credit immediately. A stream that already carried data
+	// must preserve the half-close flow, so it falls through below while still
+	// reclaiming the credit up front.
 	case streamSYNSent:
-		fallthrough
+		if !s.dataSent {
+			s.state = streamReset
+			reset = true
+			removeStream = true
+			releaseCredit = true
+			break
+		}
+		// Data was sent before the handshake completed: preserve the normal
+		// FIN half-close so the peer can drain the data, but reclaim the
+		// inflight credit immediately instead of waiting for the peer's FIN.
+		s.state = streamLocalClose
+		sendFin = true
+		releaseCredit = true
+		startCloseTimer = s.session.config.StreamCloseTimeout > 0
+		break
+
+	// Opened means we need to signal a close
 	case streamSYNReceived:
-		fallthrough
 	case streamEstablished:
 		s.state = streamLocalClose
-		goto SEND_CLOSE
+		sendFin = true
+		startCloseTimer = s.session.config.StreamCloseTimeout > 0
+		break
 
 	case streamLocalClose:
+		// Already half-closed locally; nothing more to send.
+		break
 	case streamRemoteClose:
 		s.state = streamClosed
-		closeStream = true
-		goto SEND_CLOSE
+		sendFin = true
+		removeStream = true
+		break
 
 	case streamClosed:
 	case streamReset:
+		s.stateLock.Unlock()
+		return nil
 	default:
+		s.stateLock.Unlock()
 		panic("unhandled state")
 	}
-	s.stateLock.Unlock()
-	return nil
-SEND_CLOSE:
+
 	// This shouldn't happen (the more realistic scenario to cancel the
 	// timer is via processFlags) but just in case this ever happens, we
 	// cancel the timer to prevent dangling timers.
@@ -375,16 +439,35 @@ SEND_CLOSE:
 	// remote side poorly behaves and never responds with a FIN to complete
 	// the close. After the specified timeout, we clean our resources up no
 	// matter what.
-	if !closeStream && s.session.config.StreamCloseTimeout > 0 {
+	if startCloseTimer {
 		s.closeTimer = time.AfterFunc(
 			s.session.config.StreamCloseTimeout, s.closeTimeout)
 	}
 
 	s.stateLock.Unlock()
-	_ = s.sendClose()
+
+	switch {
+	case reset:
+		// Never handshaked and no data: hard reset and drop the stream now.
+		_ = s.sendReset()
+	case sendFin:
+		_ = s.sendClose()
+	}
 	s.notifyWaiting()
-	if closeStream {
-		s.session.closeStream(s.id)
+
+	// Reclaim any outstanding inflight SYN credit. For a reset stream the whole
+	// stream goes away; for a half-closed stream only the credit is returned
+	// while the stream stays in the map to finish closing. A later ACK or
+	// closeStream is a no-op because the inflight entry is removed here.
+	if releaseCredit || removeStream {
+		s.session.streamLock.Lock()
+		// releaseInflightSYN is a no-op when there is no inflight entry, so it
+		// is safe to call for an established stream being removed as well.
+		s.session.releaseInflightSYN(s.id)
+		if removeStream {
+			delete(s.session.streams, s.id)
+		}
+		s.session.streamLock.Unlock()
 	}
 	return nil
 }
@@ -436,9 +519,20 @@ func (s *Stream) processFlags(flags uint16) error {
 	if flags&flagACK == flagACK {
 		if s.state == streamSYNSent {
 			s.state = streamEstablished
+			s.session.establishStream(s.id)
+		} else if s.state != streamEstablished &&
+			s.state != streamLocalClose &&
+			s.state != streamRemoteClose &&
+			s.state != streamClosed &&
+			s.state != streamReset {
+			// An ACK is only expected while the handshake is pending or the
+			// stream is alive/closing. Anything else is genuinely unexpected.
+			s.session.logger.Printf("[WARN] yamux: received ACK for non-syn-sent stream %d in state %d", s.id, s.state)
 		}
+		// When the stream was closed or reset before the ACK arrived, its
+		// inflight SYN credit was already returned, so a late ACK must not
+		// touch the semaphore again. Simply stop waiting for establishment.
 		asyncNotify(s.establishCh)
-		s.session.establishStream(s.id)
 	}
 	if flags&flagFIN == flagFIN {
 		switch s.state {

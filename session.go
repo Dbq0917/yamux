@@ -722,15 +722,27 @@ func (s *Session) incomingStream(id uint32) error {
 // was not yet established, then this will give the credit back.
 func (s *Session) closeStream(id uint32) {
 	s.streamLock.Lock()
-	if _, ok := s.inflight[id]; ok {
-		select {
-		case <-s.synCh:
-		default:
-			s.logger.Printf("[ERR] yamux: SYN tracking out of sync")
-		}
-	}
+	s.releaseInflightSYN(id)
 	delete(s.streams, id)
 	s.streamLock.Unlock()
+}
+
+// releaseInflightSYN returns the semaphore credit and drops the inflight
+// tracking for an outgoing stream whose SYN was never acknowledged. It is a
+// no-op once the stream has been established or its credit already returned,
+// so it is safe to call both when a half-closed stream is torn down and when a
+// stream abandoned mid-handshake reclaims its credit up front.
+// streamLock must be held.
+func (s *Session) releaseInflightSYN(id uint32) {
+	if _, ok := s.inflight[id]; !ok {
+		return
+	}
+	delete(s.inflight, id)
+	select {
+	case <-s.synCh:
+	default:
+		s.logger.Printf("[ERR] yamux: SYN tracking out of sync")
+	}
 }
 
 // establishStream is used to mark a stream that was in the
@@ -738,14 +750,10 @@ func (s *Session) closeStream(id uint32) {
 func (s *Session) establishStream(id uint32) {
 	s.streamLock.Lock()
 	if _, ok := s.inflight[id]; ok {
-		delete(s.inflight, id)
-	} else {
-		s.logger.Printf("[ERR] yamux: established stream without inflight SYN (no tracking entry)")
+		// The normal path: the credit is still held here, hand it back.
+		s.releaseInflightSYN(id)
 	}
-	select {
-	case <-s.synCh:
-	default:
-		s.logger.Printf("[ERR] yamux: established stream without inflight SYN (didn't have semaphore)")
-	}
+	// If the inflight entry is gone, the stream was closed before the ACK
+	// arrived and its credit was already reclaimed. Nothing else to do.
 	s.streamLock.Unlock()
 }
